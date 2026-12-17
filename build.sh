@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -eu
+python3 tests/looks.py
 bt="${BT:-$ANDROID_HOME/build-tools/35.0.0}"
 api="${API:-$ANDROID_HOME/platforms/android-35/android.jar}"
 out=build
 mkdir -p $out
+rm -f build/Gate21.apk build/Gate21.apk.idsig
 rm -rf build/classes build/dex
 mkdir build/classes build/dex
 "$bt/aapt2" compile --dir res -o build/res.zip
-"$bt/aapt2" link -I "$api" --manifest AndroidManifest.xml -o build/base.apk build/res.zip
+"$bt/aapt2" link -A assets -I "$api" --manifest AndroidManifest.xml -o build/base.apk build/res.zip
 if [ -n "${ECJ:-}" ]; then
  java -jar "$ECJ" -proc:none -source 1.8 -target 1.8 -bootclasspath "$api:$bt/core-lambda-stubs.jar" -d build/classes src/*.java
 else

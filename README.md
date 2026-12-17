@@ -1,23 +1,31 @@
-# Gate 21
+# Gate 21 / 0.2.0 beta
 
-An experimental Camera2 app for the OPPO F21s Pro 5G. Android 10 or newer. No account, network permission or storage permission. Captures go to DCIM/Gate21. The microphone is optional. The portrait interface uses orientation metadata for landscape captures. Rotate before pressing the shutter.
+Offline Camera2 app for OPPO F21s Pro 5G and Redmi 13 5G. Android 10+. A single APK queries the device at runtime. Hardware validation is pending on both models.
 
-## First shoot
+## Shoot
 
-1. Open Camera Info and copy the report for each lens. Lens cycles through IDs that Android makes public.
-2. Start with Direct AVC, Auto bitrate and 30 fps. Tap the red shutter to start, then Stop. Check framing, sound and motion in Last Shot. Pausing the app ends recording.
-3. Controls → Resolution defaults to the largest listed pixel count after encoder size filtering. Sensor aspect appears only for a matching shape within 0.025 of the active width/height ratio. It picks the largest matching size. Leave stabilization off and digital zoom at 1× for the widest framing. Compare the recorded field of view against a still on a tripod. This cannot prove full sensor readout or bypass vendor crops.
-4. For grading, turn on Software Log and check Resolution again. Preview stays standard. Import Gate21-to-SDR.cube as a 1D LUT in a compatible editor for a starting point. Use Direct for normal playback or to avoid extra GPU processing.
-5. Tap Video to switch to Photo. JPEG quality requests 100. RAW DNG replaces JPEG when selected on a compatible camera. Android may expose only binned sizes. There is no forced 64 MP mode, artificial upscaling or vendor night processing.
+- Allow camera access. Microphone permission is optional. Use the mode button to switch between photo and video. Rotate the phone before capture. The controls stay in portrait.
+- Choose Presets for maximum detail JPEG, clean video, software Log, Amber, or compact recording. Use Clean for the direct video path with the lowest processing overhead.
+- Swipe the look strip. Amber warms highlights, Coast cools shadows, Portra softens contrast, Chrome increases saturation, Jade shifts shadows toward green, Silver is monochrome, and Dusk leans purple. Controls adjusts creative LUT strength. Log is video-only and fixed at full strength.
+- Tap the preview to request focus and metering on supported lenses. Choose ISO to enable shutter adjustment. Auto ISO restores exposure compensation. The requested shutter is bounded by frame duration in video. The top overlay shows reported ISO, shutter and focal length plus requested zoom.
+- Controls also contains available sizes, bitrate, codec, frame-rate targets, white balance, focus, stabilization, torch, thirds, frame guides, a sampled luma histogram and a photo timer. Frame guides and scopes are preview-only. Volume keys trigger capture by default.
+- While recording, the mode button pauses and resumes. Stop finalizes the clip. Leaving the app ends recording. The app checks free space before and during recording.
+- Gallery shows accessible captures in DCIM/Gate21. Tap a tile for a system viewer or hold Gallery to open the last saved item. JPEG with a creative look keeps the original and exports a second JPEG. The copy uses at most 16 MP and can be smaller to respect the memory budget. Wait for export before another graded shot. RAW DNG, when available, bypasses LUTs.
 
-## Controls and limits
+## Sensor access
 
-Controls depend on the camera. Pick manual ISO to expose shutter speed. Auto ISO restores automatic exposure and compensation. Video shutter duration is limited to one frame. FPS is a target, and actual frame delivery depends on light, camera, heat and encoder. The sizes are advertised candidates. A failed recording setup retries once with AVC, automatic bitrate, 30 fps target and up to 1080p when available. This changes saved settings. Choose a smaller resolution if needed. A failed preview can reset camera controls. Frame guides and thirds are preview only. An approximate preview label indicates a stream aspect mismatch.
+Camera Info lists Android camera output sizes for the current lens. Lens cycles through public camera IDs. Maximum detail checks regular JPEG, high resolution JPEG and Android 12+ maximum pixel mode streams. An unsupported high-resolution capture may switch to regular JPEG. Retry the shot after a failure. The OEM 64 MP and 108 MP modes may be private.
 
-Software Log maps each normalized processed SDR channel x to 0.09 + 0.82 × log(1 + 63 × x^2.2) / log(64). The supplied LUT inverts this approximation before compression losses. This is an 8-bit SDR workflow. It adds no dynamic range, cannot recover clipping and may show banding. No native OPPO Log, RAW video or 10-bit HDR is claimed.
+Sensor aspect under Resolution appears for stream shapes within 0.025 of the active-array ratio. It chooses the largest matching shape. Set zoom to 1× and turn off stabilization for the widest candidate framing. This does not prove full sensor readout. Video dimensions are filtered by the encoder and additionally by texture support when grading. FPS and bitrate are requests. A rejected recording setup can retry AVC at up to 1080p with a 30 fps target. Preview failure can reset controls and looks. Check the active settings after fallback.
 
-## Build and verification
+## Color
 
-Install JDK 17, Android SDK platform 35, Build Tools 35.0.0 and zip. Set ANDROID_HOME and run `bash build.sh`. Output is `build/Gate21.apk`. The build creates a local test signing key. Each fresh CI runner has a different key. Android requires the same key for in-place updates. Keep a private key for your own builds and never commit it.
+The build generates eight 33×33×33 RGB tables with red varying fastest within each blue slice. Both the GPU shader and JPEG exporter interpolate between samples. The video encodes the selected look. Software Log remaps each normalized processed channel x to 0.09 + 0.82 × log(1 + 63 × x^2.2) / log(64). The companion Gate21-to-SDR.cube approximates the inverse in editors supporting 1D LUTs. This SDR workflow cannot recover clipped detail. Native sensor Log, RAW video, 10-bit recording and 4K are not implied.
 
-Before relying on the app, test a short clip in each mode on the actual phone, verify landscape rotation, compare audio sync and inspect JPEG/DNG dimensions in Gallery. Test low light, interrupted recording, denied microphone permission and reopening the camera. No physical OPPO tests have been performed.
+## Build and validation
+
+Use JDK 17, Python 3, zip, Android SDK platform 35 and Build Tools 35.0.0. Set ANDROID_HOME and run `bash build.sh`. Output is build/Gate21.apk. The development keystore stays local. Fresh CI builds use different test keys and cannot update builds signed elsewhere. Use a protected stable release key for distribution.
+
+On Linux with Mesa EGL and GLES installed, run `python3 tests/verify.py` after building. This validates archive contents, compiles and links the external texture shader, and checks synthetic color readbacks through a 2D test sampler. It does not exercise the camera HAL or hardware encoder.
+
+Before release, on each physical device, test permission denial, every public lens, preview orientation, switching looks, JPEG dimensions and rotation, RAW where offered, audio sync across pause/resume and a sustained thermal recording. Check recovery after interruption, repeated open/close, and a low-storage stop. Compare actual crop against a tripod still and inspect saved media in a separate viewer. Record the Camera Info report and build version with any failure.

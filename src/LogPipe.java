@@ -8,7 +8,7 @@ import static android.opengl.EGL14.*;
 import static android.opengl.GLES20.*;
 import java.nio.*;
 
-// Own all GL operations on the camera handler thread. Preview stays ungraded.
+// Own all GL operations on the camera handler thread. Each target owns its EGL context.
 final class LogPipe {
     private EGLDisplay display;
     private EGLSurface output;
@@ -17,10 +17,10 @@ final class LogPipe {
     Surface input;
     private final float[] transform=new float[16];
     private int program, matrix;
-    private long start=-1, previous=-1;
+    private long previous=-1;
     private FloatBuffer vertices;
     private static void check(boolean ok) {
-        if(!ok) throw new IllegalStateException("GPU log unavailable");
+        if(!ok) throw new IllegalStateException("GPU grading unavailable");
     }
     private static int shader(int type, String code) {
         int id=glCreateShader(type);
@@ -31,7 +31,8 @@ final class LogPipe {
         check(ok[0]!=0);
         return id;
     }
-    void open(Surface sink,int width,int height, Handler worker, Runnable error) {
+    void open(Surface sink,int width,int height, Handler worker, Runnable error, android.content.Context ctx,
+              int look,float mix,int rotation,boolean mirror,boolean preview) throws java.io.IOException {
         display=eglGetDisplay(EGL_DEFAULT_DISPLAY);
         check(eglInitialize(display,new int[2],0,new int[2],0));
         EGLConfig[] config=new EGLConfig[1];
@@ -44,10 +45,10 @@ final class LogPipe {
         program=glCreateProgram();
         glAttachShader(program,shader(GL_VERTEX_SHADER,
             "attribute vec4 pos; uniform mat4 tx; varying vec2 uv; void main(){gl_Position=pos;uv=(tx*vec4(pos.xy*.5+.5,0.,1.)).xy;}"));
-        glAttachShader(program,shader(GL_FRAGMENT_SHADER,
-            "#extension GL_OES_EGL_image_external : require\nprecision highp float; uniform samplerExternalOES cam; varying vec2 uv;"+
-            "void main(){vec3 x=clamp(texture2D(cam,uv).rgb,0.,1.);vec3 linear=pow(x,vec3(2.2));"+
-            "gl_FragColor=vec4(.09+.82*log(1.+63.*linear)/log(64.),1.);}"));
+        try(java.io.InputStream in=ctx.getAssets().open("grade.frag");
+            java.util.Scanner sc=new java.util.Scanner(in,"UTF-8")){
+            glAttachShader(program,shader(GL_FRAGMENT_SHADER,sc.useDelimiter("\\A").next()));
+        }
         glLinkProgram(program);
         int[] id=new int[1];
         glGetProgramiv(program,GL_LINK_STATUS,id,0);
@@ -59,7 +60,30 @@ final class LogPipe {
         int pos=glGetAttribLocation(program,"pos");
         glEnableVertexAttribArray(pos);
         glVertexAttribPointer(pos,2,GL_FLOAT,false,0,vertices);
-        glViewport(0,0,width,height);
+        boolean swap=rotation%180!=0;
+        glViewport(0,0,swap?height:width,swap?width:height);
+        glActiveTexture(GL_TEXTURE1);
+        glGenTextures(1,id,0);
+        glBindTexture(GL_TEXTURE_2D,id[0]);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        byte[] bytes=Looks.data(ctx,look);
+        ByteBuffer pixels=ByteBuffer.allocateDirect(bytes.length);
+        pixels.put(bytes).rewind();
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGB,1089,33,0,GL_RGB,GL_UNSIGNED_BYTE,pixels);
+        glUniform1i(glGetUniformLocation(program,"lut"),1);
+        glUniform1f(glGetUniformLocation(program,"strength"),mix);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1i(glGetUniformLocation(program,"cam"),0);
+        float[] orientation=new float[16],combined=new float[16];
+        Matrix.setIdentityM(orientation,0);
+        Matrix.translateM(orientation,0,.5f,.5f,0);
+        Matrix.rotateM(orientation,0,rotation,0,0,1);
+        if(mirror)Matrix.scaleM(orientation,0,-1,1,1);
+        Matrix.translateM(orientation,0,-.5f,-.5f,0);
         glGenTextures(1,id,0);
         int target=GLES11Ext.GL_TEXTURE_EXTERNAL_OES;
         glBindTexture(target,id[0]);
@@ -68,19 +92,27 @@ final class LogPipe {
         stream=new SurfaceTexture(id[0]);
         stream.setDefaultBufferSize(width,height);
         input=new Surface(stream);
+        int[] dimensions=new int[2];
         stream.setOnFrameAvailableListener(s->{
             if(stream!=s)return;
             try {
+                check(eglMakeCurrent(display,output,output,context));
                 s.updateTexImage();
                 long t=s.getTimestamp();
                 if(t<=previous)return;
                 previous=t;
-                if(start<0)start=t;
+                
                 s.getTransformMatrix(transform);
-                glUniformMatrix4fv(matrix,1,false,transform,0);
+                Matrix.multiplyMM(combined,0,transform,0,orientation,0);
+                glUniformMatrix4fv(matrix,1,false,combined,0);
+                if(preview){
+                    check(eglQuerySurface(display,output,EGL_WIDTH,dimensions,0));
+                    check(eglQuerySurface(display,output,EGL_HEIGHT,dimensions,1));
+                    glViewport(0,0,dimensions[0],dimensions[1]);
+                }
                 glDrawArrays(GL_TRIANGLE_STRIP,0,4);
                 check(glGetError()==GL_NO_ERROR);
-                check(EGLExt.eglPresentationTimeANDROID(display,output,t));
+                if(!preview)check(EGLExt.eglPresentationTimeANDROID(display,output,t));
                 check(eglSwapBuffers(display,output));
             } catch(RuntimeException e){error.run();}
         },worker);

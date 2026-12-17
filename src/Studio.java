@@ -26,7 +26,8 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
     Handler work;
     CameraManager manager;
     SharedPreferences prefs;
-    TextureView texture;
+    TextureView texture,graded;
+    volatile boolean showingGrade;
     FrameLayout stage;
     Guides guides;
     TextView info,detail,fire,mode,lens,clock,settings;
@@ -48,6 +49,176 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         for(View v:children)line.addView(v,new LinearLayout.LayoutParams(0,-1,1));
         parent.addView(line,-1,dp(height));return line;
     }
+    final TextView[] chips=new TextView[Looks.names.length];
+    HorizontalScrollView rail;
+    TextView readout;
+    long sampled,measured;
+    final int[] histogram=new int[48];
+    final Bitmap sample=Bitmap.createBitmap(96,54,Bitmap.Config.ARGB_8888);
+    final int[] pixels=new int[96*54];
+    float fx=-1,fy;
+    final int[] colors={0xff8b949e,0xffe4a369,0xff449eae,0xffd49a97,0xff8c9de0,0xff60ae8e,0xffd0d2d5,0xffaa84bd,0xffa2a28c};
+    GradientDrawable panel(int color,int radius){
+        GradientDrawable shape=new GradientDrawable();
+        shape.setColor(color);shape.setCornerRadius(dp(radius));return shape;
+    }
+    void addRail(LinearLayout root){
+        rail=new HorizontalScrollView(this);rail.setHorizontalScrollBarEnabled(false);
+        LinearLayout line=new LinearLayout(this);
+        rail.addView(line);
+        for(int n=0;n<chips.length;n++){
+            final int i=n;
+            TextView chip=chips[n]=label(Looks.names[n].toUpperCase(Locale.ROOT),11,PAPER);
+            chip.setPadding(dp(14),0,dp(14),0);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(38));
+            lp.setMargins(dp(3),dp(4),dp(3),dp(4));
+            line.addView(chip,lp);
+            chip.setBackground(panel(0xff22262c,12));
+            chip.setOnClickListener(v->work.post(()->{
+                if(!ready||recording||busy)return;
+                if(raw()){note("Switch to JPEG to use a look");return;}
+                if(!video&&i==Looks.LOG)return;
+                String k=video?"Video look":"Photo look";
+                if(i==Looks.LOG)note("Software Log · processed SDR");
+                change(e->e.putInt(k,i));
+            }));
+        }
+        root.addView(rail,-1,dp(46));
+    }
+    void showLook(int selected,boolean vid,boolean rec,boolean dng){
+        for(int i=0;i<chips.length;i++){
+            TextView v=chips[i];
+            boolean chosen=i==selected;
+            v.setVisibility(i==Looks.LOG&&!vid?View.GONE:View.VISIBLE);
+            v.setBackground(panel(chosen?colors[i]:0xff202329,12));
+            v.setTextColor(chosen?INK:colors[i]);v.setSelected(chosen);
+            v.setEnabled(!rec&&!dng);
+        }
+        rail.setAlpha(rec||dng?.55f:1);
+        rail.post(()->rail.smoothScrollTo(chips[selected].getLeft()-(rail.getWidth()-chips[selected].getWidth())/2,0));
+    }
+    void scope(){
+        if(!active||!flag("Histogram",false)||SystemClock.elapsedRealtime()-sampled<350)return;
+        sampled=SystemClock.elapsedRealtime();
+        if((showingGrade?graded:texture).getBitmap(sample)==null)return;
+        sample.getPixels(pixels,0,96,0,0,96,54);
+        Arrays.fill(histogram,0);
+        for(int c:pixels){
+            int luma=(54*((c>>16)&255)+183*((c>>8)&255)+19*(c&255))>>8;
+            histogram[luma*48/256]++;
+        }
+        guides.invalidate();
+    }
+    void overlay(Canvas c,int w,int h,Paint p){
+        if(flag("Histogram",false)){
+            int peak=1;for(int x:histogram)peak=Math.max(peak,x);
+            float l=dp(10),base=h-dp(12);
+            p.setColor(0x98000000);
+            c.drawRoundRect(l,base-dp(49),l+dp(106),base,dp(7),dp(7),p);
+            for(int i=0;i<48;i++){
+                p.setColor(i==47?RED:LIME);float x=l+dp(5+2*i);
+                c.drawRect(x,base-dp(5)-dp(39)*(float)Math.sqrt(histogram[i]/(float)peak),x+dp(2),base-dp(5),p);
+            }
+        }
+        if(fx>=0){
+            p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(dp(2));p.setColor(LIME);
+            float r=dp(28);
+            c.drawRoundRect(fx-r,fy-r,fx+r,fy+r,dp(8),dp(8),p);p.setStyle(Paint.Style.FILL);
+        }
+    }
+    final Runnable clearFocus=()->{fx=-1;guides.invalidate();};
+    void installGestures(){
+        GestureDetector detector=new GestureDetector(this,new GestureDetector.SimpleOnGestureListener(){
+            public boolean onDown(MotionEvent e){return true;}
+            public boolean onSingleTapUp(MotionEvent e){
+                fx=e.getX();fy=e.getY();guides.invalidate();
+                guides.removeCallbacks(clearFocus);guides.postDelayed(clearFocus,1300);
+                float x=fx/guides.getWidth(),y=fy/guides.getHeight();
+                work.post(()->focusAt(x,y));return true;
+            }
+        });
+        guides.setOnTouchListener((v,e)->detector.onTouchEvent(e));
+    }
+    CaptureRequest.Builder live;
+    int focusSeq;
+    void focusAt(float x,float y){
+        if(!ready||busy||session==null||live==null)return;
+        if(val("Focus",-1)>=0){note("Manual focus selected");return;}
+        if(!has(caps.get(CONTROL_AF_AVAILABLE_MODES),CaptureRequest.CONTROL_AF_MODE_AUTO)){note("Autofocus unavailable");return;}
+        try{
+            if(front)x=1-x;
+            int deg=caps.get(SENSOR_ORIENTATION);
+            float u=deg==90?y:deg==270?1-y:deg==180?1-x:x;
+            float v=deg==90?1-x:deg==270?x:deg==180?1-y:y;
+            Rect crop=live.get(CaptureRequest.SCALER_CROP_REGION);
+            float rw=crop.width(),rh=crop.height();
+            if(rw/rh>ratio(viewSize))rw=rh*(float)ratio(viewSize);else rh=rw/(float)ratio(viewSize);
+            int cx=(int)(crop.centerX()+(u-.5f)*rw),cy=(int)(crop.centerY()+(v-.5f)*rh);
+            int d=Math.max(1,(int)(Math.min(rw,rh)/14));
+            Rect rect=new Rect(cx-d,cy-d,cx+d,cy+d);rect.intersect(crop);
+            MeteringRectangle[] box={new MeteringRectangle(rect,900)};
+            if(caps.get(CONTROL_MAX_REGIONS_AF)>0)live.set(CaptureRequest.CONTROL_AF_REGIONS,box);
+            if(caps.get(CONTROL_MAX_REGIONS_AE)>0)live.set(CaptureRequest.CONTROL_AE_REGIONS,box);
+            live.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_AUTO);
+            live.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_START);
+            session.capture(live.build(),null,work);
+            live.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+            session.setRepeatingRequest(live.build(),telemetry,work);
+            int token=generation,id=++focusSeq;
+            work.postDelayed(()->{
+                if(token!=generation||id!=focusSeq||session==null)return;
+                try{
+                    live.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                    session.capture(live.build(),null,work);
+                    live.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                    live.set(CaptureRequest.CONTROL_AE_REGIONS,null);live.set(CaptureRequest.CONTROL_AF_REGIONS,null);
+                    tune(live,false);session.setRepeatingRequest(live.build(),telemetry,work);
+                }catch(Exception ignored){}
+            },3000);
+        }catch(Exception e){note("Tap focus unavailable");}
+    }
+    final CameraCaptureSession.CaptureCallback telemetry=new CameraCaptureSession.CaptureCallback(){
+        public void onCaptureCompleted(CameraCaptureSession s,CaptureRequest b,TotalCaptureResult r){
+            long now=SystemClock.elapsedRealtime();
+            if(s!=session||now-measured<600)return;
+            measured=now;
+            Integer iso=r.get(CaptureResult.SENSOR_SENSITIVITY);
+            Long ns=r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            Float focal=r.get(CaptureResult.LENS_FOCAL_LENGTH);
+            String data=(iso==null?"Auto":"ISO "+iso)+(ns==null||ns<=0?"":"     1/"+Math.max(1,Math.round(1e9/ns))+" s")+
+                (focal==null?"":String.format(Locale.US,"     %.1f mm",focal))+
+                String.format(Locale.US,"     %.1f×",val("Zoom",10)/10f);
+            runOnUiThread(()->readout.setText(data));
+        }
+    };
+    void pauseClip(){
+        if(!recording||recorder==null)return;
+        try{
+            if(paused){recorder.resume();began+=SystemClock.elapsedRealtime()-pauseBegan;}
+            else{recorder.pause();pauseBegan=SystemClock.elapsedRealtime();}
+            paused=!paused;
+            boolean hold=paused;runOnUiThread(()->mode.setText(hold?"RESUME":"PAUSE"));
+        }catch(Exception e){note("Pause unavailable");}
+    }
+    boolean counting;
+    long freeBytes(){File dir=getExternalFilesDir(null);return dir==null?0:dir.getUsableSpace();}
+    void trigger(){
+        if(counting){counting=false;busy=false;serial++;update();return;}
+        if(!ready||busy||!active)return;
+        if(!video&&num("Timer",0)>0){counting=true;busy=true;count(num("Timer",0),++serial);return;}
+        shutter();
+    }
+    void count(int n,int id){
+        if(!active||!counting||id!=serial)return;
+        if(n==0){counting=false;busy=false;shutter();return;}
+        runOnUiThread(()->clock.setText(n+" s"));work.postDelayed(()->count(n-1,id),1000);
+    }
+    public boolean onKeyDown(int code,KeyEvent event){
+        if((code==KeyEvent.KEYCODE_VOLUME_DOWN||code==KeyEvent.KEYCODE_VOLUME_UP)&&flag("Volume shutter",true)){
+            if(event.getRepeatCount()==0)fire.performClick();return true;
+        }
+        return super.onKeyDown(code,event);
+    }
     class Guides extends View {
         Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
         Guides(){super(Studio.this);}
@@ -65,6 +236,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
                 c.drawRect(0,0,dx,h,p);c.drawRect(w-dx,0,w,h,p);
                 c.drawRect(0,0,w,dy,p);c.drawRect(0,h-dy,w,h,p);
             }
+            overlay(c,w,h,p);
         }
     }
     protected void onCreate(Bundle b){
@@ -72,6 +244,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         thread.start();work=new Handler(thread.getLooper());
         prefs=getSharedPreferences("controls",0);
         manager=getSystemService(CameraManager.class);
+        if(prefs.contains("latest"))latest=Uri.parse(prefs.getString("latest",""));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root=new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(INK);
@@ -79,37 +252,67 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
             v.setPadding(dp(6),in.getSystemWindowInsetTop(),dp(6),in.getSystemWindowInsetBottom());return in;
         });
         settings=label("CONTROLS",11,PAPER);clock=label("READY",12,LIME);
-        row(root,50,label("GATE / 21",15,LIME),clock,settings);
-        info=label("Connecting camera…",13,PAPER);root.addView(info,-1,dp(36));
+        row(root,48,label("GATE / 21",15,LIME),clock,settings);
+        settings.setBackground(panel(0xff22262c,16));
+        info=label("Connecting camera…",13,PAPER);root.addView(info,-1,dp(31));
         stage=new FrameLayout(this);texture=new TextureView(this);guides=new Guides();
-        stage.addView(texture);stage.addView(guides);
+        stage.setBackgroundColor(Color.BLACK);
+        graded=new TextureView(this);graded.setOpaque(false);graded.setAlpha(.001f);
+        graded.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
+            public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h){launch();}
+            public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){}
+            public void onSurfaceTextureUpdated(SurfaceTexture t){if(showingGrade)scope();}
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture t){
+                work.post(()->{if(showingGrade)disconnect();t.release();});return false;
+            }
+        });
+        stage.addView(texture);stage.addView(graded);stage.addView(guides);installGestures();
+        readout=label("",10,PAPER);readout.setTypeface(Typeface.MONOSPACE);
+        readout.setBackground(panel(0x99000000,12));
+        FrameLayout.LayoutParams meter=new FrameLayout.LayoutParams(-2,dp(25),Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+        meter.topMargin=dp(7);stage.addView(readout,meter);
         root.addView(stage,new LinearLayout.LayoutParams(-1,0,1));
-        detail=label("",11,LIME);root.addView(detail,-1,dp(40));
+        detail=label("",11,LIME);root.addView(detail,-1,dp(32));addRail(root);
         mode=label("VIDEO",13,PAPER);lens=label("LENS",12,PAPER);
         fire=label("",12,INK);fire.setContentDescription("Shutter");
         FrameLayout holder=new FrameLayout(this);
         holder.addView(fire,new FrameLayout.LayoutParams(dp(74),dp(74),Gravity.CENTER));
-        row(root,94,mode,holder,lens);
-        TextView last=label("LAST SHOT",11,PAPER),report=label("CAMERA INFO",11,PAPER);
-        row(root,48,last,report);
+        row(root,84,mode,holder,lens);
+        TextView last=label("GALLERY",11,PAPER),report=label("CAMERA INFO",10,PAPER),quick=label("PRESETS",11,LIME);
+        row(root,46,last,quick,report);
+        quick.setOnClickListener(v->work.post(()->{
+            if(!ready||busy||recording)return;
+            Menu presets=new Menu();
+            presets.add("Maximum detail  ·  JPEG",()->preset(0));
+            presets.add("Clean video  ·  maximum size",()->preset(1));
+            presets.add("Grade later  ·  software Log",()->preset(2));
+            presets.add("Amber  ·  30 fps target",()->preset(3));
+            presets.add("Compact video  ·  up to 720p",()->preset(4));
+            presets.show("Capture presets");
+        }));
         setContentView(root);
         texture.setSurfaceTextureListener(this);
-        fire.setOnClickListener(v->{if(!granted(CAMERA))permissions();else work.post(this::shutter);});
+        fire.setOnClickListener(v->{if(!granted(CAMERA))permissions();else work.post(this::trigger);});
         settings.setOnClickListener(v->work.post(()->{if(ready&&!recording&&!busy)controls();}));
-        mode.setOnClickListener(v->work.post(()->{if(!busy&&!recording&&device!=null){video=!video;fallback=false;configure(false);}}));
+        mode.setOnClickListener(v->work.post(()->{if(recording){pauseClip();return;}if(!busy&&!recording&&device!=null){video=!video;fallback=false;configure(false);}}));
         lens.setOnClickListener(v->work.post(()->{if(!busy&&!recording&&ids!=null&&ids.length>0){index=(index+1)%ids.length;connect();}}));
         report.setOnClickListener(v->work.post(this::report));
-        last.setOnClickListener(v->{
-            if(latest==null){note("No captures this session");return;}
-            try{startActivity(new Intent(Intent.ACTION_VIEW,latest).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));}
-            catch(Exception e){note("Open DCIM/Gate21 in Gallery");}
-        });
+        last.setOnClickListener(v->work.post(()->{
+            if(!busy&&!recording)runOnUiThread(()->startActivity(new Intent(this,Roll.class)));
+            else note("Finish capture first");
+        }));
+        last.setOnLongClickListener(v->{work.post(()->{if(!busy&&!recording)runOnUiThread(this::openLatest);});return true;});
         sensor=new OrientationEventListener(this){
             public void onOrientationChanged(int angle){
                 if(angle>=0&&Math.abs((angle-rotation+540)%360-180)>55)rotation=((angle+45)/90*90)%360;
             }
         };
         if(!granted(CAMERA))permissions();
+    }
+    void openLatest(){
+            if(latest==null){note("No saved captures yet");return;}
+            try{startActivity(new Intent(Intent.ACTION_VIEW,latest).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));}
+            catch(Exception e){note("Open DCIM/Gate21 in Gallery");}
     }
     boolean granted(String p){return checkSelfPermission(p)==PackageManager.PERMISSION_GRANTED;}
     void permissions(){requestPermissions(new String[]{CAMERA,RECORD_AUDIO},4);}
@@ -118,12 +321,12 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         if(granted(CAMERA))launch();else info.setText("Tap shutter to grant camera access");
     }
     protected void onResume(){super.onResume();active=true;sensor.enable();launch();}
-    void launch(){if(active&&texture.isAvailable()&&granted(CAMERA))work.post(()->{if(device==null&&!opening)connect();});}
+    void launch(){if(active&&texture.isAvailable()&&graded.isAvailable()&&granted(CAMERA))work.post(()->{if(device==null&&!opening)connect();});}
     protected void onPause(){active=false;sensor.disable();work.post(this::disconnect);super.onPause();}
-    protected void onDestroy(){work.post(thread::quitSafely);super.onDestroy();}
+    protected void onDestroy(){work.post(()->{exports.shutdown();thread.quitSafely();});super.onDestroy();}
     public void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h){launch();}
     public boolean onSurfaceTextureDestroyed(SurfaceTexture t){work.post(()->{disconnect();t.release();});return false;}
-    public void onSurfaceTextureUpdated(SurfaceTexture t){}
+    public void onSurfaceTextureUpdated(SurfaceTexture t){if(!showingGrade)scope();}
     public void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h){}
     void note(String msg){runOnUiThread(()->Toast.makeText(this,msg,Toast.LENGTH_SHORT).show());}
     String[] ids;
@@ -137,7 +340,24 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
     ImageReader reader;
     Size size,viewSize;
     MediaRecorder recorder;
-    LogPipe pipe;
+    LogPipe pipe,monitor;
+    Surface screen;
+    boolean ultra,paused;
+    long pauseBegan;
+    final java.util.concurrent.ExecutorService exports=java.util.concurrent.Executors.newSingleThreadExecutor();
+    final java.util.concurrent.atomic.AtomicBoolean exporting=new java.util.concurrent.atomic.AtomicBoolean();
+    int look(){return raw()?0:num(video?"Video look":"Photo look",video&&flag("Software Log",false)?Looks.LOG:0);}
+    float mix(){return look()==Looks.LOG?1:num("Strength",100)/100f;}
+    StreamConfigurationMap maxMap(){
+        return Build.VERSION.SDK_INT>=31?caps.get(SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION):null;
+    }
+    boolean maxOnly(Size selected){
+        if(video||maxMap()==null)return false;
+        int format=raw()?ImageFormat.RAW_SENSOR:ImageFormat.JPEG;
+        List<Size> normal=new ArrayList<>();
+        add(normal,map.getOutputSizes(format));add(normal,map.getHighResolutionOutputSizes(format));
+        return !normal.contains(selected);
+    }
     Uri pending;
     ParcelFileDescriptor fd;
     long began;
@@ -147,7 +367,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
     int val(String k,int def){return num(key(k),def);}
     boolean has(int[] list,int x){if(list!=null)for(int y:list)if(x==y)return true;return false;}
     boolean raw(){return !video&&val("DNG",0)==1&&has(caps.get(REQUEST_AVAILABLE_CAPABILITIES),REQUEST_AVAILABLE_CAPABILITIES_RAW);}
-    boolean log(){return flag("Software Log",false);}
+    boolean log(){return look()!=0;}
     boolean hevc(){return flag("HEVC",false);}
     int angle(){return (caps.get(SENSOR_ORIENTATION)+(front?-rotation:rotation)+360)%360;}
     void connect(){
@@ -188,9 +408,14 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         }else{
             int format=raw()?ImageFormat.RAW_SENSOR:ImageFormat.JPEG;
             add(list,map.getOutputSizes(format));add(list,map.getHighResolutionOutputSizes(format));
+            StreamConfigurationMap max=maxMap();
+            if(max!=null){
+                add(list,max.getOutputSizes(format));add(list,max.getHighResolutionOutputSizes(format));
+            }
         }
         list.sort((a,b)->Long.compare(area(b),area(a)));return list;
     }
+    MediaCodecInfo.VideoCapabilities currentCodec;
     MediaCodecInfo.VideoCapabilities codec(){
         String mime=hevc()?"video/hevc":"video/avc";
         MediaCodecInfo.VideoCapabilities other=null;
@@ -210,7 +435,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
     }
     Size previewSize(){
         List<Size> list=new ArrayList<>();add(list,map.getOutputSizes(SurfaceTexture.class));
-        list.sort(Comparator.comparingDouble(s->(area(s)>2073600?10:0)+Math.abs(ratio(s)-ratio(size))*100-area(s)/3000000.));
+        list.sort(Comparator.comparingDouble(s->(area(s)>2073600?10:0)+Math.abs(ratio(s)-ratio(size))*100+(log()?Math.abs(area(s)-921600)/3000000.:-area(s)/3000000.)));
         return list.get(0);
     }
     void layout(){
@@ -220,7 +445,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         runOnUiThread(()->{
             int w=stage.getWidth(),h=stage.getHeight();
             if(w>a*h)w=(int)(a*h);else h=(int)(w/a);
-            for(View v:new View[]{texture,guides})v.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
+            for(View v:new View[]{texture,graded,guides})v.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
             guides.invalidate();
         });
     }
@@ -229,6 +454,9 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         int goal=val("FPS",30);
         long ns=log()?map.getOutputMinFrameDuration(SurfaceTexture.class,size):map.getOutputMinFrameDuration(MediaRecorder.class,size);
         if(ns>0)goal=Math.min(goal,(int)Math.round(1e9/ns));
+        MediaCodecInfo.VideoCapabilities vc=currentCodec;
+        if(vc!=null&&vc.isSizeSupported(size.getWidth(),size.getHeight()))
+            goal=Math.min(goal,vc.getSupportedFrameRatesFor(size.getWidth(),size.getHeight()).getUpper().intValue());
         final int wanted=goal;
         return Collections.min(Arrays.asList(choices),Comparator.comparingInt(r->
             Math.abs(r.getUpper()-wanted)*100+r.getUpper()-r.getLower()));
@@ -266,6 +494,11 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         if(video&&has(caps.get(CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES),1))
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,val("EIS",0));
         Rect a=caps.get(SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if(still&&ultra&&Build.VERSION.SDK_INT>=31){
+            b.set(CaptureRequest.SENSOR_PIXEL_MODE,CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+            Rect full=caps.get(SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION);
+            if(full!=null)a=full;
+        }
         float z=val("Zoom",10)/10f;
         int dx=(int)(a.width()*(1-1/z)/2),dy=(int)(a.height()*(1-1/z)/2);
         b.set(CaptureRequest.SCALER_CROP_REGION,new Rect(a.left+dx,a.top+dy,a.right-dx,a.bottom-dy));
@@ -284,19 +517,31 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         try{
             if(!start){
                 List<Size> options=sizes();
-                if(video&&options.isEmpty()){
-                    prefs.edit().putInt("HEVC",0).putInt("Software Log",0).apply();
+                if(video&&(options.isEmpty()||codec()==null)){
+                    prefs.edit().putInt("HEVC",0).putInt("Video look",0).apply();
                     note("No matching encoder size. Using Direct AVC.");
                     options=sizes();
                 }
-                size=choose(options);
+                currentCodec=video?codec():null;size=choose(options);
                 if(fallback&&video)for(Size s:sizes())if(s.getWidth()<=1920&&s.getHeight()<=1080){size=s;break;}
             }
-            viewSize=previewSize();layout();
-            SurfaceTexture t=texture.getSurfaceTexture();
+            ultra=maxOnly(size);viewSize=previewSize();layout();
+            showingGrade=log();
+            SurfaceTexture t=(showingGrade?graded:texture).getSurfaceTexture();
+            runOnUiThread(()->{graded.setAlpha(showingGrade?1:.001f);texture.setAlpha(showingGrade?.001f:1);});
             if(t==null){busy=false;return;}
-            t.setDefaultBufferSize(viewSize.getWidth(),viewSize.getHeight());
-            preview=new Surface(t);
+            int w=viewSize.getWidth(),h=viewSize.getHeight(),rot=caps.get(SENSOR_ORIENTATION);
+            boolean swap=log()&&rot%180!=0;
+            t.setDefaultBufferSize(swap?h:w,swap?w:h);
+            screen=new Surface(t);
+            preview=screen;
+            if(log()){
+                monitor=new LogPipe();
+                monitor.open(screen,w,h,work,()->{
+                    if(token==generation)failed(start,"Preview grading failed");
+                },this,look(),mix(),rot,front,true);
+                preview=monitor.input;
+            }
             List<Surface> outputs=new ArrayList<>();outputs.add(preview);
             if(!video){
                 reader=ImageReader.newInstance(size.getWidth(),size.getHeight(),raw()?ImageFormat.RAW_SENSOR:ImageFormat.JPEG,2);
@@ -321,7 +566,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
                         b.addTarget(preview);if(start)b.addTarget(videoTarget);
                         tune(b,false);
                         if(start){recorder.start();began=SystemClock.elapsedRealtime();}
-                        s.setRepeatingRequest(b.build(),null,work);
+                        live=b;s.setRepeatingRequest(b.build(),telemetry,work);
                         recording=start;busy=false;ready=true;update();
                         if(start)tick.run();
                     }catch(Exception e){failed(start,e.toString());}
@@ -350,7 +595,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         if(start){note("Recording unavailable. Try Direct or a smaller size.");configure(false);return;}
         if(!fallback){
             fallback=true;
-            prefs.edit().putInt(key("DNG"),0).putInt(key("ISO"),0).putInt(key("Focus"),-1)
+            prefs.edit().putInt("Video look",0).putInt("Photo look",0).putInt(key("DNG"),0).putInt(key("ISO"),0).putInt(key("Focus"),-1)
                 .putInt(key("Torch"),0).putInt(key("EIS"),0).putInt(key("Zoom"),10)
                 .putInt(key("WB"),1).putInt(key("FPS"),30).putString(key("Photo size"),"max").apply();
             if(!video)for(Size s:sizes())if(area(s)<=13000000){prefs.edit().putString(resolutionKey(),s.toString()).apply();break;}
@@ -359,25 +604,29 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
     }
     boolean retry;
     void update(){
-        boolean rec=recording,vid=video;
+        boolean rec=recording,vid=video,dng=raw();int selected=look();
         String line=(front?"Front ":"Rear ")+ids[index]+"    "+size+"    "+(video?fpsRange().getUpper()+" fps target":raw()?"RAW DNG":"JPEG 100");
-        String meta=video?(log()?"SW LOG":"DIRECT")+"   "+(hevc()?"HEVC":"AVC")+"   "+bitrate()/1000000+" Mb/s"+(audio()?"   MIC":"   MUTE"):"ISO "+(val("ISO",0)==0?"AUTO":val("ISO",0))+"   "+String.format(Locale.US,"%.1f MP",area(size)/1e6);
+        String meta=video?(log()?Looks.names[look()].toUpperCase(Locale.ROOT):"DIRECT")+"   "+(hevc()?"HEVC":"AVC")+"   "+bitrate()/1000000+" Mb/s"+(audio()?"   MIC":"   MUTE"):"ISO "+(val("ISO",0)==0?"AUTO":val("ISO",0))+"   "+String.format(Locale.US,"%.1f MP",area(size)/1e6);
         final String description=meta+(Math.abs(ratio(viewSize)-ratio(size))>.03?"   ≈ preview":"");
         runOnUiThread(()->{
             info.setText(line);detail.setText(description);
-            mode.setText(vid?"VIDEO ⇄":"PHOTO ⇄");
+            mode.setText(rec?"PAUSE":vid?"VIDEO ⇄":"PHOTO ⇄");
+            showLook(selected,vid,rec,dng);
             clock.setTextColor(rec?RED:LIME);clock.setText(rec?"● 00:00":"READY");
             GradientDrawable d=new GradientDrawable();d.setColor(vid?RED:PAPER);
             d.setCornerRadius(dp(rec?14:40));d.setStroke(dp(4),PAPER);fire.setBackground(d);
-            fire.setText(rec?"STOP":"");settings.setAlpha(rec?.4f:1);mode.setAlpha(rec?.4f:1);lens.setAlpha(rec?.4f:1);
+            fire.setText(rec?"STOP":"");settings.setAlpha(rec?.4f:1);mode.setAlpha(1);lens.setAlpha(rec?.4f:1);
         });
         if(retry&&!recording){retry=false;configure(true);}
     }
     Runnable tick=new Runnable(){
         public void run(){
             if(!recording)return;
-            long sec=(SystemClock.elapsedRealtime()-began)/1000;
-            String text=String.format(Locale.US,"● %02d:%02d",sec/60,sec%60);
+            if(freeBytes()<64L*1024*1024){
+                stop();note("Stopped to leave room for the file");configure(false);return;
+            }
+            long sec=((paused?pauseBegan:SystemClock.elapsedRealtime())-began)/1000;
+            String text=paused?"PAUSED":String.format(Locale.US,"● %02d:%02d",sec/60,sec%60);
             runOnUiThread(()->clock.setText(text));work.postDelayed(this,500);
         }
     };
@@ -386,12 +635,13 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         ContentValues v=new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME,"G21_"+System.currentTimeMillis()+"."+ext);
         v.put("mime_type",mime);v.put("relative_path","DCIM/Gate21");v.put("is_pending",1);
-        Uri u=getContentResolver().insert(video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI,v);
+        Uri u=getContentResolver().insert(mime.startsWith("video")?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI,v);
         if(u==null)throw new IOException("Storage unavailable");return u;
     }
     void publish(Uri u)throws IOException{
         ContentValues v=new ContentValues();v.put("is_pending",0);
         if(getContentResolver().update(u,v,null,null)!=1)throw new IOException("Publish failed");
+        prefs.edit().putString("latest",u.toString()).apply();
         runOnUiThread(()->latest=u);
     }
     void discard(Uri u){if(u!=null)try{getContentResolver().delete(u,null,null);}catch(Exception ignored){}}
@@ -411,13 +661,13 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
             recorder.setAudioSamplingRate(48000);recorder.setAudioEncodingBitRate(192000);
         }
         recorder.setOrientationHint(angle());recorder.setOutputFile(fd.getFileDescriptor());
-        recorder.setOnErrorListener((r,a,b)->{if(token==generation)failed(true,"Encoder error");});
+        recorder.setOnErrorListener((r,a,b)->{if(token==generation&&r==recorder)failed(true,"Encoder error");});
         recorder.prepare();encoder=recorder.getSurface();videoTarget=encoder;
         if(log()){
             pipe=new LogPipe();
             pipe.open(encoder,size.getWidth(),size.getHeight(),work,()->{
                 if(token==generation)failed(true,"Log pipeline failed");
-            });videoTarget=pipe.input;
+            },this,look(),mix(),0,false,false);videoTarget=pipe.input;
         }
     }
     void stop(){
@@ -429,7 +679,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         clearSession();
     }
     void clearSession(){
-        generation++;ready=false;busy=false;recording=false;work.removeCallbacks(tick);
+        generation++;counting=false;live=null;ready=false;busy=false;recording=false;work.removeCallbacks(tick);
         if(session!=null){session.close();session=null;}
         if(pipe!=null){pipe.close();pipe=null;}
         if(encoder!=null){encoder.release();encoder=null;}
@@ -438,7 +688,9 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         discard(pending);pending=null;
         if(shot!=null){shot.close();shot=null;}result=null;
         if(reader!=null){reader.close();reader=null;}
-        if(preview!=null){preview.release();preview=null;}
+        if(monitor!=null){monitor.close();monitor=null;}
+        if(screen!=null){screen.release();screen=null;}
+        preview=null;paused=false;
     }
     void disconnect(){
         epoch++;opening=false;retry=false;fallback=false;
@@ -451,6 +703,9 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
     void shutter(){
         if(busy||!ready||!active)return;
         if(recording){stop();configure(false);return;}
+        if(freeBytes()<96L*1024*1024){
+            note("Low storage. Free space before capturing.");return;
+        }
         if(video){configure(true);return;}
         busy=true;int id=++serial,token=generation;
         runOnUiThread(()->clock.setText("SAVING"));
@@ -463,11 +718,21 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
                     if(id==serial&&token==generation&&busy){result=res;savePhoto();}
                 }
                 public void onCaptureFailed(CameraCaptureSession s,CaptureRequest req,CaptureFailure reason){
-                    if(id==serial&&token==generation&&busy)photoDone("Capture failed");
+                    if(id==serial&&token==generation&&busy)captureError();
                 }
             },work);
             work.postDelayed(()->{if(id==serial&&token==generation&&busy){photoDone("Capture timed out");configure(false);}},12000);
-        }catch(Exception e){photoDone("Capture failed");}
+        }catch(Exception e){captureError();}
+    }
+    void captureError(){
+        if(ultra||raw()){
+            photoDone("High-resolution capture rejected. Switching to regular JPEG.");
+            prefs.edit().putInt(key("DNG"),0).apply();
+            for(Size s:sizes())if(!maxOnly(s)&&area(s)<=16000000L){
+                prefs.edit().putString(resolutionKey(),s.toString()).apply();break;
+            }
+            configure(false);
+        }else photoDone("Capture failed");
     }
     void savePhoto(){
         if(shot==null||result==null)return;
@@ -485,8 +750,41 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
                     while(buf.hasRemaining()){int n=Math.min(buf.remaining(),bytes.length);buf.get(bytes,0,n);out.write(bytes,0,n);}
                 }
             }
-            publish(u);photoDone("Photo saved");
+            publish(u);
+            if(look()!=0)export(u,look(),mix());
+            photoDone(look()==0?"Photo saved":"Original saved");
         }catch(Exception e){discard(u);photoDone("Unable to save photo");}
+    }
+    // Preserve the original at native resolution. Process one bounded working bitmap.
+    void export(Uri original,int style,float amount){
+        if(!exporting.compareAndSet(false,true)){note("Previous export busy. Kept original only.");return;}
+        exports.execute(()->{
+            Uri copy=null;Bitmap image=null;
+            try{
+                BitmapFactory.Options opts=new BitmapFactory.Options();
+                opts.inJustDecodeBounds=true;
+                try(InputStream in=getContentResolver().openInputStream(original)){BitmapFactory.decodeStream(in,null,opts);}
+                opts.inJustDecodeBounds=false;opts.inMutable=true;opts.inSampleSize=1;
+                long budget=Math.min(16000000L,Runtime.getRuntime().maxMemory()/14);
+                while((long)opts.outWidth*opts.outHeight/opts.inSampleSize/opts.inSampleSize>budget)opts.inSampleSize*=2;
+                int orientation;
+                try(InputStream in=getContentResolver().openInputStream(original)){
+                    orientation=new ExifInterface(in).getAttributeInt(ExifInterface.TAG_ORIENTATION,1);
+                }
+                try(InputStream in=getContentResolver().openInputStream(original)){image=BitmapFactory.decodeStream(in,null,opts);}
+                Looks.apply(image,Looks.data(this,style),amount);
+                copy=create("jpg","image/jpeg");
+                try(OutputStream out=getContentResolver().openOutputStream(copy)){
+                    if(!image.compress(Bitmap.CompressFormat.JPEG,98,out))throw new IOException();
+                }
+                try(ParcelFileDescriptor p=getContentResolver().openFileDescriptor(copy,"rw")){
+                    ExifInterface ex=new ExifInterface(p.getFileDescriptor());
+                    ex.setAttribute(ExifInterface.TAG_ORIENTATION,""+orientation);ex.saveAttributes();
+                }
+                publish(copy);note(Looks.names[style]+" copy saved · "+image.getWidth()+" × "+image.getHeight());
+            }catch(Exception|OutOfMemoryError e){discard(copy);note("Graded export failed. Original retained.");}
+            finally{if(image!=null)image.recycle();exporting.set(false);}
+        });
     }
     void photoDone(String msg){
         if(shot!=null)shot.close();shot=null;result=null;busy=false;note(msg);update();
@@ -498,9 +796,37 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         void show(String title){
             runOnUiThread(()->{
                 if(!active||isFinishing())return;
-                new AlertDialog.Builder(Studio.this).setTitle(title)
-                    .setItems(names.toArray(new String[0]),(d,i)->actions.get(i).run())
-                    .setNegativeButton("Close",null).show();
+                Dialog sheet=new Dialog(Studio.this,android.R.style.Theme_Material_NoActionBar);
+                LinearLayout body=new LinearLayout(Studio.this);body.setOrientation(LinearLayout.VERTICAL);
+                body.setBackground(panel(0xff16191e,22));body.setPadding(dp(16),dp(12),dp(16),dp(18));
+                TextView close=label("DONE",12,LIME);
+                LinearLayout header=new LinearLayout(Studio.this);
+                TextView heading=label(title,17,PAPER);heading.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+                header.addView(heading,new LinearLayout.LayoutParams(0,-1,1));header.addView(close,dp(64),-1);
+                body.addView(header,-1,dp(54));close.setOnClickListener(v->sheet.dismiss());
+                ScrollView scroll=new ScrollView(Studio.this);
+                LinearLayout list=new LinearLayout(Studio.this);list.setOrientation(LinearLayout.VERTICAL);
+                scroll.addView(list);
+                for(int n=0;n<names.size();n++){
+                    final int idx=n;
+                    String[] fields=names.get(n).split("    ·    ",2);
+                    LinearLayout item=new LinearLayout(Studio.this);
+                    item.setPadding(dp(11),0,dp(11),0);item.setBackground(panel(0xff22262c,11));
+                    TextView titleView=label(fields[0],14,fields[0].startsWith("✓")?LIME:PAPER);
+                    titleView.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+                    titleView.setLetterSpacing(.01f);
+                    item.addView(titleView,new LinearLayout.LayoutParams(0,-1,1));
+                    if(fields.length>1)item.addView(label(fields[1],12,LIME),-2,-1);
+                    item.setOnClickListener(v->{sheet.dismiss();actions.get(idx).run();});
+                    LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(54));lp.bottomMargin=dp(4);
+                    list.addView(item,lp);
+                }
+                int height=Math.min(dp(58*names.size()),(int)(getResources().getDisplayMetrics().heightPixels*.59));
+                body.addView(scroll,-1,height);
+                sheet.setContentView(body);Window win=sheet.getWindow();
+                win.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+                win.setGravity(Gravity.BOTTOM);win.setDimAmount(.45f);win.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                sheet.show();win.setLayout(-1,-2);
             });
         }
         void option(String title,String k,int def,int[] values,String[] labels){
@@ -525,6 +851,20 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
             fallback=false;configure(false);
         });
     }
+    void preset(int type){
+        work.post(()->{
+            if(!ready||busy||recording)return;
+            video=type!=0;fallback=false;
+            SharedPreferences.Editor e=prefs.edit().putInt(key("DNG"),0).putInt(key("Zoom"),10)
+                .putInt(key("ISO"),0).putInt(key("EV"),0).putInt(key("EIS"),0).putInt(key("Focus"),-1)
+                .putInt(key("WB"),1).putInt(key("FPS"),30).putInt("HEVC",0).putInt("Strength",100)
+                .putInt("Mbps",type==4?8:0).putInt("Photo look",0).putInt("Video look",type==2?Looks.LOG:type==3?1:0);
+            e.apply();
+            String target="max";
+            if(type==4)for(Size s:sizes())if(s.getWidth()<=1280&&s.getHeight()<=720){target=s.toString();break;}
+            prefs.edit().putString(resolutionKey(),target).apply();configure(false);
+        });
+    }
     void controls(){
         Menu m=new Menu(),res=new Menu();
         String k=resolutionKey();
@@ -540,8 +880,8 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         }
         m.add("Resolution    ·    "+size,()->res.show("Capture size"));
         if(video){
-            m.toggle("Software Log (SDR)","Software Log",0);
-            m.toggle("HEVC instead of AVC","HEVC",0);
+            
+            m.toggle("HEVC encoding","HEVC",0);
             if(granted(RECORD_AUDIO))m.toggle("Microphone","Microphone",1);
             else m.add("Allow microphone",()->requestPermissions(new String[]{RECORD_AUDIO},5));
             m.option("Bitrate (Mb/s)","Mbps",0,new int[]{0,8,16,24,35,50,75,100},new String[]{"Auto","8","16","24","35","50","75","100"});
@@ -576,6 +916,10 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
         m.option("White balance",key("WB"),1,awb,Arrays.stream(awb).mapToObj(i->wb[i]).toArray(String[]::new));
         int[] zoom=Arrays.stream(new int[]{10,12,15,20,30,40,50,60,80,100}).filter(i->i<=10*caps.get(SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)).toArray();
         m.option("Digital zoom",key("Zoom"),10,zoom,Arrays.stream(zoom).mapToObj(i->i/10f+"×").toArray(String[]::new));
+        if(!video)m.option("Self timer","Timer",0,new int[]{0,3,5,10},new String[]{"Off","3 s","5 s","10 s"});
+        if(!raw()&&look()!=Looks.LOG)m.option("LUT strength","Strength",100,new int[]{20,40,60,80,100},new String[]{"20%","40%","60%","80%","100%"});
+        m.toggle("Live histogram","Histogram",0);
+        m.toggle("Volume shutter","Volume shutter",1);
         m.toggle("Thirds grid","Grid",1);
         m.option("Frame guide","Frame guide",0,new int[]{0,1,2,3},new String[]{"Off","Square","16:9","2.39:1"});
         m.add("Reset all controls",()->change(e->e.clear()));
@@ -591,7 +935,7 @@ public class Studio extends Activity implements TextureView.SurfaceTextureListen
             "\n\nRecorder\n"+Arrays.toString(map.getOutputSizes(MediaRecorder.class))+
             "\n\nJPEG\n"+Arrays.toString(map.getOutputSizes(ImageFormat.JPEG))+
             "\n\nHigh resolution JPEG\n"+Arrays.toString(map.getHighResolutionOutputSizes(ImageFormat.JPEG))+
-            "\n\nSensor aspect matches proportions only. Full sensor readout is unverified. Software Log remaps processed SDR. Preview stays standard.";
+            "\n\nMaximum-resolution JPEG: "+(maxMap()==null?"Unavailable":Arrays.toString(maxMap().getOutputSizes(ImageFormat.JPEG)))+"\nSensor aspect matches proportions only. Full sensor readout is unverified. Software Log remaps processed SDR. LUT preview shows the selected look.";
         runOnUiThread(()->{if(active)new AlertDialog.Builder(this).setTitle("Camera2 report").setMessage(data)
             .setPositiveButton("Close",null).setNeutralButton("Copy",(d,i)->getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Camera2",data))).show();});
     }
