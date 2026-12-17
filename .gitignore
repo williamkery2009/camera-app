@@ -1,6 +1,1 @@
-build/
-.gradle/
-local.properties
-*.jks
-*.keystore
-.idea/
+cat: .gitignore: No such file or directory
